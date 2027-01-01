@@ -18,6 +18,7 @@ p{margin:0}
 #flash{position:absolute;right:16px;bottom:20px;width:84px;height:84px;padding:0;border-radius:50%;opacity:.88}
 #game:has(#panel:not([hidden])) #flash,#game:has(#panel:not([hidden])) #tools{visibility:hidden}
 #tools{position:absolute;right:10px;top:46px;display:flex;gap:6px}
+#tmsg{color:#ffc1e3}
 #tilt2{background:#4b2563;color:var(--ink)}
 #tools button[hidden],#tilt2[hidden]{display:none}
 #tools button{min-height:44px;padding:0 13px;font-size:14px;background:#4b2563;color:var(--ink)}
@@ -34,6 +35,7 @@ p{margin:0}
 <p id="msg">Proleť noční roklí a doveď ztracené světlušky na paseku. Tvoje světlo pomalu hasne, dobiješ ho nad květy.</p>
 <p id="how">Táhni prstem kdekoli, nakláněj telefon, nebo použij šipky. Záblesk (mezerník) spálí pavučiny a zažene netopýry, ale stojí kus světla.</p>
 <button id="tilt2" aria-pressed="false" hidden>Ovládat náklonem: vypnuto</button>
+<p id="tmsg" role="status" hidden></p>
 <button id="go">Vzlétnout</button>
 </section>
 </main>
@@ -51,30 +53,57 @@ const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 // Náklon: výchozí poloha se nastaví podle toho, jak telefon držíš při startu
 let tilt=false,zero=null,lean=[0,0],heard=false,lock=null;
 const canTilt='DeviceOrientationEvent' in window&&matchMedia('(pointer:coarse)').matches;
-function onTilt(e){
-  if(e.gamma==null||e.beta==null)return;
+function useTilt(gx,gy){
   heard=true;
-  const G=e.gamma*Math.PI/180,B=e.beta*Math.PI/180;
-  // Směr tíže v osách displeje, funguje i na šířku a u otočeného skládacího telefonu
-  const gx=Math.cos(B)*Math.sin(G),gy=-Math.sin(B),a=((screen.orientation?.angle??window.orientation??0))*Math.PI/180;
+  const a=((screen.orientation?.angle??window.orientation??0))*Math.PI/180;
   const x=gx*Math.cos(a)-gy*Math.sin(a),y=-(gx*Math.sin(a)+gy*Math.cos(a));
   if(!zero)zero=[x,y];
   lean=[x-zero[0],y-zero[1]].map(v=>{const m=Math.max(0,Math.abs(v)-.035);return Math.sign(v)*Math.min(1,m/.33)});
+  if(tiltMsg){tiltMsg='';showTilt()}
+}
+// Směr tíže v osách displeje, funguje i na šířku a u otočeného skládacího telefonu
+let fromOrient=false,soft=null,tiltMsg='',tries=0;
+function onTilt(e){
+  if(e.gamma==null||e.beta==null)return;
+  fromOrient=true;
+  const G=e.gamma*Math.PI/180,B=e.beta*Math.PI/180;
+  useTilt(Math.cos(B)*Math.sin(G),-Math.sin(B));
+}
+// Záloha: některé telefony posílají jen údaje z akcelerometru
+function onMotion(e){
+  const q=e.accelerationIncludingGravity;
+  if(fromOrient||!q||q.x==null||q.y==null)return;
+  const n=[-q.x/9.81,-q.y/9.81];
+  soft=soft?soft.map((v,i)=>v+(n[i]-v)*.2):n;
+  useTilt(soft[0],soft[1]);
 }
 function showTilt(){
   $('tilt').setAttribute('aria-pressed',tilt);$('tilt2').setAttribute('aria-pressed',tilt);
   $('tilt2').textContent='Ovládat náklonem: '+(tilt?'zapnuto':'vypnuto');
+  $('tmsg').textContent=tiltMsg;$('tmsg').hidden=!tiltMsg;
 }
-async function setTilt(on){
-  if(on&&DeviceOrientationEvent.requestPermission){
-    try{on=await DeviceOrientationEvent.requestPermission()!=='denied'}catch(e){}
-  }
-  tilt=on;zero=null;lean=[0,0];heard=false;
-  window.removeEventListener('deviceorientation',onTilt);
-  if(on){
-    addEventListener('deviceorientation',onTilt);
-    setTimeout(()=>{if(tilt&&!heard){setTilt(false);say('Náklon tu nefunguje');$('tilt2').textContent='Náklon tu není dostupný'}},1500);
-  }
+function setTilt(on){
+  const n=++tries;
+  tilt=on;zero=null;lean=[0,0];heard=false;fromOrient=false;soft=null;tiltMsg='';
+  removeEventListener('deviceorientation',onTilt);removeEventListener('devicemotion',onMotion);
+  if(!on){showTilt();return}
+  // Posloucháme hned, na odpověď o povolení se nečeká
+  addEventListener('deviceorientation',onTilt);addEventListener('devicemotion',onMotion);
+  let answer='';
+  const ask=[window.DeviceOrientationEvent,window.DeviceMotionEvent].map(E=>{
+    try{return Promise.resolve(E?.requestPermission?.()).then(r=>{if(r==='denied')answer='denied'},()=>{})}catch(e){return null}
+  });
+  const check=last=>{
+    if(n!==tries||!tilt||heard)return;
+    if(last){tilt=false;removeEventListener('deviceorientation',onTilt);removeEventListener('devicemotion',onMotion)}
+    tiltMsg=!last?'Čekám na čidlo. Pokud se prohlížeč ptá na povolení, potvrď ho.'
+      :(answer?'Prohlížeč přístup k pohybovým čidlům zakázal. ':'Prohlížeč neposílá žádná data z pohybových čidel. ')
+      +(navigator.brave?'Brave je často blokuje: povol pohybové senzory v nastavení webu, nebo hru otevři v Chromu.':'V nastavení webu povol pohybové senzory a načti stránku znovu.');
+    if(state==='play')say(last?'Náklon je blokovaný':'Čekám na čidlo');
+    showTilt();
+  };
+  setTimeout(()=>check(false),1500);
+  Promise.race([Promise.all(ask),new Promise(r=>setTimeout(r,8000))]).then(()=>setTimeout(()=>check(true),3000));
   showTilt();
 }
 async function awake(){try{lock=await navigator.wakeLock?.request('screen')}catch(e){}}
